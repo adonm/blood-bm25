@@ -1,0 +1,296 @@
+namespace bm25
+
+// ============================================================================
+// Portable Binary Segment Codec ("DFTZ" + Zstd + "DFTS" v2 + Roaring Portable)
+// Pure byte-buffer serialization (`caps: []`, zero storage/cache coupling).
+// ============================================================================
+
+/// Safety bound on compressed and decompressed segment payload sizes (64 MiB).
+pub const MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(b: [u8], at: u64) -> u64 {
+    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4).to_u64() << 32)
+}
+
+/// Serialize an `Index` into a Zstd-compressed portable `"DFTZ"`/`"DFTS"` v2 binary segment.
+pub fn encode_segment(idx: Index) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(b"DFTS")
+    raw.push_u32_le(2u32) // version 2: positional postings
+    let flags: u8 = (if idx.cfg.lowercase { 1u8 } else { 0u8 })
+        | (if idx.cfg.stem { 2u8 } else { 0u8 })
+        | (if idx.cfg.strip_stopwords { 4u8 } else { 0u8 })
+    raw.push_byte(flags)
+    let doc_count = idx.doc_lengths.len()
+    raw.push_u64_le(doc_count)
+    raw.push_u64_le(std.f64.to_bits(idx.avg_len))
+    for i in 0..doc_count {
+        raw.push_u32_le(idx.doc_lengths[i])
+        match idx.doc_keys[i] {
+            .Int(v) => {
+                raw.push_byte(1u8)
+                raw.push_u64_le(v.to_u64())
+            }
+            .Text(s) => {
+                raw.push_byte(2u8)
+                let sb: [u8] = s
+                raw.push_u32_le(sb.len().to_u32())
+                raw.push_bytes(sb)
+            }
+        }
+    }
+    let tkeys = idx.terms.keys_view()
+    raw.push_u64_le(tkeys.len())
+    for i in 0..tkeys.len() {
+        let term = tkeys[i]
+        let tb: [u8] = term
+        raw.push_u32_le(tb.len().to_u32())
+        raw.push_bytes(tb)
+        if idx.terms.get_view(term) is .Some(tp) {
+            let rbytes = tp.docs.encode_portable()
+            raw.push_u32_le(rbytes.len().to_u32())
+            raw.push_bytes(rbytes.view_of())
+            raw.push_u32_le(tp.doc_ids.len().to_u32())
+            for j in 0..tp.doc_ids.len() {
+                raw.push_u32_le(tp.doc_ids[j])
+                raw.push_u16_le(tp.freqs[j])
+            }
+            raw.push_u32_le(tp.pos_offsets.len().to_u32())
+            for po in tp.pos_offsets { raw.push_u32_le(po) }
+            raw.push_u32_le(tp.positions.len().to_u32())
+            for pp in tp.positions { raw.push_u32_le(pp) }
+        } else {
+            raw.push_u32_le(0u32)
+            raw.push_u32_le(0u32)
+            raw.push_u32_le(0u32)
+            raw.push_u32_le(0u32)
+        }
+    }
+    let payload = std.compress.zstd.compress(raw.view_of())
+    let wrapped = std.bytes.Bytes.with_capacity(12 + payload.len())
+    wrapped.push_bytes(b"DFTZ")
+    wrapped.push_u64_le(raw.len())
+    wrapped.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move wrapped)
+}
+
+/// Decode a `"DFTZ"` Zstd-compressed portable segment (`DFTS` v1 or v2) back into an `Index`.
+pub fn decode_segment(bytes: [u8]) -> Index fails { Error } {
+    if bytes.len() > MAX_SEGMENT_BYTES {
+        fail .LimitExceeded("compressed segment exceeds 64 MiB limit")
+    }
+    if bytes.len() < 12 {
+        fail .Truncated("segment shorter than 12-byte DFTZ header")
+    }
+    if !(bytes[0] == 'D' && bytes[1] == 'F' && bytes[2] == 'T' && bytes[3] == 'Z') {
+        fail .InvalidFormat("missing DFTZ header magic")
+    }
+    let raw_len = read_u64_le(bytes, 4)
+    if raw_len > MAX_SEGMENT_BYTES {
+        fail .LimitExceeded("declared uncompressed segment size exceeds 64 MiB limit")
+    }
+    let max_out = std.num.min(std.num.max(raw_len + 64, 65536), MAX_SEGMENT_BYTES + 64)
+    let raw = try {
+        std.compress.zstd.decompress(bytes[12..bytes.len()], max_out)?
+    } catch {
+        e => fail .InvalidFormat("zstd decompress failed: ${std.text.show(e)}")
+    }
+    let b = raw.view_of()
+    if b.len() != raw_len {
+        fail .InvalidFormat("uncompressed length ${b.len()} does not match header $raw_len")
+    }
+    if b.len() < 25 {
+        fail .Truncated("payload shorter than 25-byte DFTS header")
+    }
+    if !(b[0] == 'D' && b[1] == 'F' && b[2] == 'T' && b[3] == 'S') {
+        fail .InvalidFormat("invalid DFTS payload magic")
+    }
+    let ver = read_u32_le(b, 4)
+    if ver != 1u32 && ver != 2u32 {
+        fail .InvalidFormat("unsupported DFTS version $ver")
+    }
+    let flags = b[8]
+    if (flags & ~7u8) != 0u8 {
+        fail .InvalidFormat("unknown analyzer flag bits in DFTS header")
+    }
+    let cfg = Config {
+        lowercase: (flags & 1u8) != 0u8
+        stem: (flags & 2u8) != 0u8
+        strip_stopwords: (flags & 4u8) != 0u8
+    }
+    let doc_count = read_u64_le(b, 9)
+    let avg_len = std.f64.from_bits(read_u64_le(b, 17))
+    if !std.f64.is_finite(avg_len) || avg_len < 0.0 {
+        fail .InvalidFormat("non-finite or negative avg_doc_len")
+    }
+    let pos: u64 = 25
+    if doc_count > 0xFFFF_FFFFu64 || doc_count > (b.len() - pos) / 5 {
+        fail .Truncated("doc_count $doc_count exceeds segment payload")
+    }
+    let doc_lengths: Vec<u32> = Vec.with_capacity(doc_count)
+    let doc_keys: Vec<DocKey> = Vec.with_capacity(doc_count)
+    let key_to_doc: Map<DocKey, u32> = Map.new()
+    let total_tokens: u64 = 0
+    for di in 0..doc_count {
+        if b.len() - pos < 5 { fail .Truncated("truncated doc table entry") }
+        let dl = read_u32_le(b, pos)
+        doc_lengths.push(dl)
+        total_tokens += dl.to_u64()
+        pos += 4
+        let tag = b[pos]
+        pos += 1
+        let k: DocKey = if tag == 1u8 {
+            if b.len() - pos < 8 { fail .Truncated("truncated int doc key") }
+            let iv = read_u64_le(b, pos).to_i64()
+            pos += 8
+            .Int(iv)
+        } else if tag == 2u8 {
+            if b.len() - pos < 4 { fail .Truncated("truncated text doc key length") }
+            let slen = read_u32_le(b, pos).to_u64()
+            pos += 4
+            if b.len() - pos < slen { fail .Truncated("truncated text doc key bytes") }
+            let sv = try {
+                std.text.from_utf8_slice(b[pos..(pos + slen)])?
+            } catch {
+                _ => fail .InvalidFormat("invalid UTF-8 in text doc key")
+            }
+            pos += slen
+            .Text(move sv)
+        } else {
+            fail .InvalidFormat("unknown doc key tag $tag")
+        }
+        key_to_doc.insert(k.clone(), di.to_u32())
+        doc_keys.push(move k)
+    }
+    if b.len() - pos < 8 { fail .Truncated("truncated term count") }
+    let term_count = read_u64_le(b, pos)
+    pos += 8
+    if term_count > (b.len() - pos) / 12 {
+        fail .Truncated("term_count $term_count exceeds segment payload")
+    }
+    let terms: Map<str, TermPostings> = Map.new()
+    for _t in 0..term_count {
+        if b.len() - pos < 4 { fail .Truncated("truncated term length") }
+        let tlen = read_u32_le(b, pos).to_u64()
+        pos += 4
+        if b.len() - pos < tlen { fail .Truncated("truncated term bytes") }
+        let term = try {
+            std.text.from_utf8_slice(b[pos..(pos + tlen)])?
+        } catch {
+            _ => fail .InvalidFormat("invalid UTF-8 in vocabulary term")
+        }
+        pos += tlen
+        if terms.contains(term) {
+            fail .InvalidFormat("duplicate vocabulary term in segment")
+        }
+        if b.len() - pos < 4 { fail .Truncated("truncated roaring length") }
+        let rlen = read_u32_le(b, pos).to_u64()
+        pos += 4
+        if b.len() - pos < rlen { fail .Truncated("truncated roaring bitmap") }
+        let docs = try {
+            bitmap.Roaring.decode_portable(b[pos..(pos + rlen)])?
+        } catch {
+            e => fail .InvalidFormat("roaring decode failed: ${std.text.show(e)}")
+        }
+        pos += rlen
+        if b.len() - pos < 4 { fail .Truncated("truncated posting list length") }
+        let df = read_u32_le(b, pos).to_u64()
+        pos += 4
+        if df > (b.len() - pos) / 6 { fail .Truncated("truncated postings") }
+        if docs.len() != df {
+            fail .InvalidFormat("roaring cardinality ${docs.len()} does not match df $df")
+        }
+        if docs.max() is .Some(max_id) && max_id.to_u64() >= doc_count {
+            fail .InvalidFormat("roaring doc_id $max_id out of bounds for doc_count $doc_count")
+        }
+        let doc_ids: Vec<u32> = Vec.with_capacity(df)
+        let freqs: Vec<u16> = Vec.with_capacity(df)
+        let prev_id: u32 = 0u32
+        for j in 0..df {
+            let doc_id = read_u32_le(b, pos)
+            let freq = read_u16_le(b, pos + 4)
+            pos += 6
+            if doc_id.to_u64() >= doc_count {
+                fail .InvalidFormat("posting doc_id $doc_id out of bounds for doc_count $doc_count")
+            }
+            if j > 0 && doc_id <= prev_id {
+                fail .InvalidFormat("posting doc_ids are not strictly ascending")
+            }
+            if !docs.contains(doc_id) {
+                fail .InvalidFormat("posting doc_id $doc_id missing from roaring bitmap")
+            }
+            prev_id = doc_id
+            doc_ids.push(doc_id)
+            freqs.push(freq)
+        }
+        let pos_offsets: Vec<u32> = []
+        let positions: Vec<u32> = []
+        if ver >= 2u32 {
+            if b.len() - pos < 4 { fail .Truncated("truncated pos_offsets length") }
+            let po_n = read_u32_le(b, pos).to_u64()
+            pos += 4
+            if po_n != 0 && po_n != df {
+                fail .InvalidFormat("pos_offsets length $po_n does not match df $df")
+            }
+            if po_n > (b.len() - pos) / 4 { fail .Truncated("truncated pos_offsets") }
+            pos_offsets = Vec.with_capacity(po_n)
+            let prev_off: u32 = 0u32
+            for j in 0..po_n {
+                let off = read_u32_le(b, pos)
+                pos += 4
+                if j > 0 && off < prev_off {
+                    fail .InvalidFormat("pos_offsets are not monotonically non-decreasing")
+                }
+                prev_off = off
+                pos_offsets.push(off)
+            }
+            if b.len() - pos < 4 { fail .Truncated("truncated positions length") }
+            let pp_n = read_u32_le(b, pos).to_u64()
+            pos += 4
+            if pp_n > (b.len() - pos) / 4 { fail .Truncated("truncated positions") }
+            if !pos_offsets.is_empty() && pos_offsets[pos_offsets.len() - 1].to_u64() > pp_n {
+                fail .InvalidFormat("pos_offsets entry exceeds positions length $pp_n")
+            }
+            positions = Vec.with_capacity(pp_n)
+            for _j in 0..pp_n {
+                positions.push(read_u32_le(b, pos))
+                pos += 4
+            }
+            for j in 0..po_n {
+                let p_start = pos_offsets[j].to_u64()
+                let p_end = if j + 1 < po_n { pos_offsets[j + 1].to_u64() } else { pp_n }
+                for k in (p_start + 1)..p_end {
+                    if positions[k] <= positions[k - 1] {
+                        fail .InvalidFormat("term positions within a document are not strictly ascending")
+                    }
+                }
+            }
+        }
+        terms.insert(move term, TermPostings { docs, doc_ids, freqs, pos_offsets, positions })
+    }
+    if pos != b.len() {
+        fail .InvalidFormat("trailing bytes at offset $pos of ${b.len()}")
+    }
+    Index { cfg, total_tokens, avg_len, doc_lengths, doc_keys, key_to_doc, terms }
+}
+
+/// Companion alias for `bm25.encode_segment`.
+pub fn Index.encode_segment(idx: Index) -> Vec<u8> {
+    bm25.encode_segment(idx)
+}
+
+/// Companion alias for `bm25.decode_segment`.
+pub fn Index.decode_segment(bytes: [u8]) -> Index fails { Error } {
+    bm25.decode_segment(bytes)?
+}
