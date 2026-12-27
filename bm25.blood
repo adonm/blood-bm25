@@ -76,6 +76,12 @@ priv fn cmp_f64_total(a: f64, b: f64) -> Ordering {
 }
 
 priv fn is_english_stopword(w: str) -> bool {
+    if w.is_empty() { return false }
+    let c0 = w.byte(0)
+    if c0 != 'a' && c0 != 'b' && c0 != 'f' && c0 != 'h' && c0 != 'i'
+        && c0 != 'o' && c0 != 't' && c0 != 'w' {
+        return false
+    }
     w == "a" || w == "an" || w == "and" || w == "are" || w == "as" || w == "at"
         || w == "be" || w == "by" || w == "for" || w == "from" || w == "has"
         || w == "he" || w == "in" || w == "is" || w == "it" || w == "its"
@@ -87,6 +93,8 @@ priv fn is_english_stopword(w: str) -> bool {
 pub fn stem_english(word: str) -> str {
     let n = word.len()
     if n <= 3 { return word.clone() }
+    let last = word.byte(n - 1)
+    if last != 's' && last != 'g' && last != 'd' { return word.clone() }
     if word.ends_with("ies") && n > 4 {
         let base: view str = word[0..(n - 3)]
         return "${base.to_owned()}y"
@@ -231,6 +239,12 @@ pub struct Index {
     doc_keys: Vec<DocKey>
     key_to_doc: Map<DocKey, u32>
     terms: Map<str, TermPostings>
+    priv scratch_gids: Vec<u64> = []
+    priv scratch_counts: Vec<u32> = []
+    priv scratch_seq: Vec<u32> = []
+    priv scratch_offsets: Vec<u32> = []
+    priv scratch_cursors: Vec<u32> = []
+    priv scratch_positions: Vec<u32> = []
 }
 
 /// Create an empty BM25 index using `Config.default()`.
@@ -300,55 +314,142 @@ pub fn Index.add_doc(mut idx: Index, key: DocKey, text: str) -> u32 {
     idx.doc_keys.push(key.clone())
     idx.key_to_doc.insert(key.clone(), doc_u32)
 
-    let toks = tokenize(text, idx.cfg)
-    let tok_len = toks.len()
+    // Tokenize directly into global term-map entry indexes (resolved once per token with
+    // zero key cloning on hits), grouping per-document positions with reusable scratch.
+    let empty_gids: Vec<u64> = []
+    let empty_counts: Vec<u32> = []
+    let empty_seq: Vec<u32> = []
+    let empty_off: Vec<u32> = []
+    let empty_cur: Vec<u32> = []
+    let empty_pos: Vec<u32> = []
+    let uniq_gids = std.mem.replace(mut idx.scratch_gids, move empty_gids)
+    uniq_gids.clear()
+    let counts = std.mem.replace(mut idx.scratch_counts, move empty_counts)
+    counts.clear()
+    let term_seq = std.mem.replace(mut idx.scratch_seq, move empty_seq)
+    term_seq.clear()
+    let offsets = std.mem.replace(mut idx.scratch_offsets, move empty_off)
+    offsets.clear()
+    let cursors = std.mem.replace(mut idx.scratch_cursors, move empty_cur)
+    cursors.clear()
+    let positions = std.mem.replace(mut idx.scratch_positions, move empty_pos)
+    positions.clear()
+
+    let b: [u8] = text
+    let n = b.len()
+    let buf = std.bytes.Bytes.new()
+    let tok_len: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if !is_word_byte(b[i]) {
+            i += 1
+            continue
+        }
+        let start = i
+        let has_upper: bool = false
+        while i < n && is_word_byte(b[i]) {
+            let c = b[i]
+            if idx.cfg.lowercase && c >= 'A' && c <= 'Z' { has_upper = true }
+            i += 1
+        }
+        let tok: str = if has_upper {
+            buf.clear()
+            for k in start..i {
+                let c = b[k]
+                if c >= 'A' && c <= 'Z' {
+                    buf.push_byte(c + 32)
+                } else {
+                    buf.push_byte(c)
+                }
+            }
+            buf.to_str() ?? ""
+        } else {
+            let tv: view str = text[start..i]
+            tv.to_owned()
+        }
+        if tok.is_empty() { continue }
+        if idx.cfg.strip_stopwords && is_english_stopword(tok) { continue }
+        let final_tok = if idx.cfg.stem { stem_english(tok) } else { tok }
+        if final_tok.is_empty() { continue }
+        tok_len += 1
+        let gid: u64 = match idx.terms.index_of_opt(final_tok) {
+            .Some(gi) => gi,
+            .None => {
+                let gi = idx.terms.len()
+                let r = bitmap.Roaring.new()
+                idx.terms.insert(
+                    move final_tok,
+                    TermPostings {
+                        docs: move r
+                        doc_ids: []
+                        freqs: []
+                        pos_offsets: []
+                        positions: []
+                    },
+                )
+                gi
+            }
+        }
+        let lid: u32 = 0u32
+        let found = for li in 0..uniq_gids.len() {
+            if uniq_gids[li] == gid {
+                lid = li.to_u32()
+                break true
+            }
+        } else {
+            false
+        }
+        if found {
+            counts[lid.to_u64()] += 1u32
+        } else {
+            let nid = uniq_gids.len().to_u32()
+            uniq_gids.push(gid)
+            counts.push(1u32)
+            lid = nid
+        }
+        term_seq.push(lid)
+    }
+
     idx.doc_lengths.push(tok_len.to_u32())
     idx.total_tokens += tok_len
     idx.avg_len = idx.total_tokens.to_f64() / idx.doc_lengths.len().to_f64()
 
-    // Collect per-document term positions before appending to global posting lists.
-    let pos_map: Map<str, Vec<u32>> = Map.new()
+    // Build contiguous per-term position runs in one pass (CSR layout).
+    let uniq_n = uniq_gids.len()
+    let run: u64 = 0
+    for ui in 0..uniq_n {
+        offsets.push(run.to_u32())
+        cursors.push(run.to_u32())
+        run += counts[ui].to_u64()
+    }
+    for _pi in 0..tok_len { positions.push(0u32) }
     for pi in 0..tok_len {
-        let t = toks[pi]
-        if pos_map.contains(t) {
-            let ps = pos_map.remove(t) ?? []
-            ps.push(pi.to_u32())
-            pos_map.insert(t.clone(), move ps)
-        } else {
-            pos_map.insert(t.clone(), [pi.to_u32()])
-        }
+        let tid = term_seq[pi].to_u64()
+        let at = cursors[tid].to_u64()
+        positions[at] = pi.to_u32()
+        cursors[tid] = (at + 1).to_u32()
     }
-    let uniq_keys: Vec<str> = []
-    let uv = pos_map.keys_view()
-    for ui in 0..uv.len() { uniq_keys.push(uv[ui].clone()) }
 
-    for ui in 0..uniq_keys.len() {
-        let term = uniq_keys[ui]
-        let ps = pos_map.remove(term) ?? []
-        let tf: u16 = if ps.len() > 65535 { 65535u16 } else { ps.len().to_u16() }
-        if idx.terms.contains(term) {
-            let .Some(p) = idx.terms.remove(term) else { continue }
-            let _ = p.docs.insert(doc_u32)
-            p.doc_ids.push(doc_u32)
-            p.freqs.push(tf)
-            p.pos_offsets.push(p.positions.len().to_u32())
-            for pp in ps { p.positions.push(pp) }
-            idx.terms.insert(term.clone(), move p)
-        } else {
-            let r = bitmap.Roaring.new()
-            let _ = r.insert(doc_u32)
-            idx.terms.insert(
-                term.clone(),
-                TermPostings {
-                    docs: move r
-                    doc_ids: [doc_u32]
-                    freqs: [tf]
-                    pos_offsets: [0u32]
-                    positions: move ps
-                },
-            )
+    let vals = idx.terms.values_view_mut()
+    for ui in 0..uniq_n {
+        let gid = uniq_gids[ui]
+        let start = offsets[ui].to_u64()
+        let end = start + counts[ui].to_u64()
+        let tf: u16 = if counts[ui] > 65535 { 65535u16 } else { counts[ui].to_u16() }
+        let _ = vals[gid].docs.insert(doc_u32)
+        vals[gid].doc_ids.push(doc_u32)
+        vals[gid].freqs.push(tf)
+        vals[gid].pos_offsets.push(vals[gid].positions.len().to_u32())
+        for k in start..end {
+            vals[gid].positions.push(positions[k])
         }
     }
+    idx.scratch_gids = move uniq_gids
+    idx.scratch_counts = move counts
+    idx.scratch_seq = move term_seq
+    idx.scratch_offsets = move offsets
+    idx.scratch_cursors = move cursors
+    idx.scratch_positions = move positions
     doc_u32
 }
 
@@ -361,7 +462,7 @@ pub fn Index.build(doc_keys: [DocKey], doc_texts: [str], config: Config) -> Inde
         avg_len: 1.0
         doc_lengths: Vec.with_capacity(n)
         doc_keys: Vec.with_capacity(n)
-        key_to_doc: Map.new()
+        key_to_doc: Map.with_capacity(n)
         terms: Map.new()
     }
     for d in 0..n {
@@ -559,14 +660,20 @@ priv fn doc_matches_phrase(idx: Index, doc_id: u32, clause: PhraseClause) -> boo
 }
 
 priv fn union_group_bitmap(idx: Index, group: ClauseGroup) -> Option<bitmap.Roaring> {
-    let bms: Vec<bitmap.Roaring> = []
+    let acc = bitmap.Roaring.new()
+    let found: bool = false
     for t in group.terms {
         if idx.terms.get_view(t) is .Some(tp) {
-            bms.push(tp.docs.clone())
+            if !found {
+                acc = tp.docs.clone()
+                found = true
+            } else {
+                acc.union_with(tp.docs)
+            }
         }
     }
-    if bms.is_empty() { return .None }
-    .Some(bitmap.Roaring.union_many(bms.view_of()))
+    if !found { return .None }
+    .Some(move acc)
 }
 
 priv fn doc_matches_group(idx: Index, doc_id: u32, group: ClauseGroup) -> bool {
@@ -576,6 +683,92 @@ priv fn doc_matches_group(idx: Index, doc_id: u32, group: ClauseGroup) -> bool {
         }
     }
     false
+}
+
+/// Advance a per-term posting cursor to the first posting whose doc_id is `>= target`.
+/// Posting doc_ids and candidate doc_ids are both ascending, so total work is near-linear
+/// (exponential gallop followed by a bounded binary search).
+priv fn advance_cursor(doc_ids: [u32], cur: u64, target: u32) -> u64 {
+    let n = doc_ids.len()
+    if cur >= n || doc_ids[cur] >= target { return cur }
+    // Fast short linear probe for dense posting lists.
+    let i = cur
+    let steps: u64 = 0
+    while i < n && steps < 8 && doc_ids[i] < target {
+        i += 1
+        steps += 1
+    }
+    if i >= n || doc_ids[i] >= target { return i }
+    // Exponential gallop for sparse candidates over long posting lists.
+    let lo = i + 1
+    let hi = i + 1
+    let step: u64 = 1
+    while hi < n && doc_ids[hi] < target {
+        lo = hi + 1
+        step <<= 1
+        if step > n {
+            hi = n
+            break
+        }
+        hi = i + step
+    }
+    if hi > n { hi = n }
+    let l = lo
+    let r = hi
+    while l < r {
+        let m = l + (r - l) / 2
+        if doc_ids[m] < target { l = m + 1 } else { r = m }
+    }
+    l
+}
+
+/// Ranking comparator: higher score first, ties broken by lower `doc_idx`.
+priv fn cmp_scored(a: (u32, f64), b: (u32, f64)) -> Ordering {
+    let cmp = cmp_f64_total(b.1, a.1)
+    if cmp is .Equal { a.0.cmp(b.0) } else { cmp }
+}
+
+priv fn topk_push(mut heap: Vec<(u32, f64)>, item: (u32, f64)) {
+    heap.push(item)
+    let i = heap.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if cmp_scored(heap[i], heap[p]) is .Greater {
+            let tmp = heap[p]
+            heap[p] = heap[i]
+            heap[i] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+@inline
+priv fn topk_sift_down(mut heap: Vec<(u32, f64)>, start: u64) {
+    let n = heap.len()
+    let i = start
+    loop {
+        let l = 2 * i + 1
+        let r = 2 * i + 2
+        let best = i
+        if l < n && cmp_scored(heap[l], heap[best]) is .Greater { best = l }
+        if r < n && cmp_scored(heap[r], heap[best]) is .Greater { best = r }
+        if best == i { break }
+        let tmp = heap[i]
+        heap[i] = heap[best]
+        heap[best] = tmp
+        i = best
+    }
+}
+
+priv fn topk_replace_root(mut heap: Vec<(u32, f64)>, item: (u32, f64)) {
+    if heap.is_empty() {
+        heap.push(item)
+        return
+    }
+    heap[0] = item
+    topk_sift_down(mut heap, 0)
 }
 
 priv fn search_parsed(idx: Index, pq: ParsedQuery, options: SearchOptions) -> Vec<Hit> {
@@ -593,17 +786,24 @@ priv fn search_parsed(idx: Index, pq: ParsedQuery, options: SearchOptions) -> Ve
     }
     if uniq_q.is_empty() { return [] }
 
-    let term_bitmaps: Vec<bitmap.Roaring> = []
-    let matched_terms: Vec<str> = []
+    // Resolve postings once: term lookup by hash only per query term, never per candidate.
+    let matched_idxs: Vec<u64> = []
     for qt in uniq_q {
-        if idx.terms.get_view(qt) is .Some(tp) {
-            term_bitmaps.push(tp.docs.clone())
-            matched_terms.push(qt.clone())
+        if idx.terms.index_of_opt(qt) is .Some(ti) {
+            matched_idxs.push(ti)
         }
     }
-    if term_bitmaps.is_empty() { return [] }
+    if matched_idxs.is_empty() { return [] }
+    let tps = idx.terms.values_view()
+    let n_f = doc_count.to_f64()
+    let idfs: Vec<f64> = Vec.with_capacity(matched_idxs.len())
+    for mi in 0..matched_idxs.len() {
+        let df = tps[matched_idxs[mi]].doc_ids.len().to_f64()
+        let idf = std.f64.ln(((n_f - df + 0.5) / (df + 0.5)) + 1.0)
+        idfs.push(std.f64.max(idf, 0.0))
+    }
 
-    // Candidate set via Roaring intersection (conjunctive / +must) or union.
+    // Candidate set via Roaring intersection (conjunctive / +must) or union of borrowed postings.
     let candidates: bitmap.Roaring = if options.conjunctive {
         if pq.clause_groups.is_empty() { return [] }
         let group_bms: Vec<bitmap.Roaring> = Vec.with_capacity(pq.clause_groups.len())
@@ -620,7 +820,11 @@ priv fn search_parsed(idx: Index, pq: ParsedQuery, options: SearchOptions) -> Ve
         }
         bitmap.Roaring.intersection_many(must_bms.view_of())
     } else {
-        bitmap.Roaring.union_many(term_bitmaps.view_of())
+        let acc = tps[matched_idxs[0]].docs.clone()
+        for mi in 1..matched_idxs.len() {
+            acc.union_with(tps[matched_idxs[mi]].docs)
+        }
+        move acc
     }
 
     // Intersect candidate bitmap with every phrase's required terms before positional verification.
@@ -642,59 +846,75 @@ priv fn search_parsed(idx: Index, pq: ParsedQuery, options: SearchOptions) -> Ve
     }
     if candidates.is_empty() { return [] }
 
-    let n_f = doc_count.to_f64()
     let avgdl = std.f64.max(idx.avg_len, 1.0)
     let k1 = std.f64.max(options.k1, 0.0)
     let b = std.f64.clamp(options.b, 0.0, 1.0)
 
-    // Precompute BM25+ IDF per matched term.
-    let idfs: Vec<f64> = Vec.with_capacity(matched_terms.len())
-    for mt in matched_terms {
-        let df: f64 = if idx.terms.get_view(mt) is .Some(tp) {
-            tp.doc_ids.len().to_f64()
-        } else {
-            0.0
-        }
-        let idf = std.f64.ln(((n_f - df + 0.5) / (df + 0.5)) + 1.0)
-        idfs.push(std.f64.max(idf, 0.0))
-    }
-
     let doc_vec = candidates.to_vec()
-    let hits: Vec<Hit> = Vec.with_capacity(doc_vec.len())
+    let n_terms = matched_idxs.len()
+    let cursors: Vec<u64> = Vec.filled(n_terms, 0u64)
+    let use_topk = options.top_k > 0
+    let heap_cap = if use_topk {
+        std.num.min(options.top_k, doc_vec.len())
+    } else {
+        doc_vec.len()
+    }
+    let scored: Vec<(u32, f64)> = Vec.with_capacity(heap_cap)
+    let has_phrases = !pq.phrases.is_empty()
     for d in doc_vec {
         // Verify positional phrase constraints on candidate doc.
-        let phrase_ok = for pc in pq.phrases {
-            if !doc_matches_phrase(idx, d, pc) { break false }
-        } else {
-            true
+        if has_phrases {
+            let phrase_ok = for pc in pq.phrases {
+                if !doc_matches_phrase(idx, d, pc) { break false }
+            } else {
+                true
+            }
+            if !phrase_ok { continue }
         }
-        if !phrase_ok { continue }
 
         let dl = idx.doc_lengths[d.to_u64()].to_f64()
         let norm = k1 * (1.0 - b + b * (dl / avgdl))
         let score: f64 = 0.0
-        for ti in 0..matched_terms.len() {
-            if idx.terms.get_view(matched_terms[ti]) is .Some(tp) {
-                let tf = lookup_tf(tp, d).to_f64()
-                if tf > 0.0 {
-                    score += idfs[ti] * ((tf * (k1 + 1.0)) / (tf + norm))
-                }
+        for ti in 0..n_terms {
+            let tp = tps[matched_idxs[ti]]
+            let dids = tp.doc_ids.view_of()
+            let cur = advance_cursor(dids, cursors[ti], d)
+            cursors[ti] = cur
+            let tf_u16: u16 = if cur < dids.len() && dids[cur] == d {
+                tp.freqs[cur]
+            } else {
+                0u16
+            }
+            if tf_u16 != 0 {
+                let tf = tf_u16.to_f64()
+                score += idfs[ti] * ((tf * (k1 + 1.0)) / (tf + norm))
             }
         }
         if score > 0.0 {
-            hits.push(Hit {
-                doc_idx: d
-                doc_key: idx.doc_keys[d.to_u64()].clone()
-                score
-            })
+            let item = (d, score)
+            if use_topk {
+                if scored.len() < options.top_k {
+                    topk_push(mut scored, item)
+                } else if cmp_scored(item, scored[0]) is .Less {
+                    topk_replace_root(mut scored, item)
+                }
+            } else {
+                scored.push(item)
+            }
         }
     }
-    hits.sort_by { a, c =>
-        let cmp = cmp_f64_total(c.score, a.score)
-        if cmp is .Equal { a.doc_idx.cmp(c.doc_idx) } else { cmp }
+    scored.sort_by { a, c => cmp_scored(a, c) }
+    if options.top_k > 0 && scored.len() > options.top_k {
+        scored.truncate(options.top_k)
     }
-    if options.top_k > 0 && hits.len() > options.top_k {
-        hits.truncate(options.top_k)
+    let hits: Vec<Hit> = Vec.with_capacity(scored.len())
+    for s in scored {
+        let doc_idx = s.0
+        hits.push(Hit {
+            doc_idx
+            doc_key: idx.doc_keys[doc_idx.to_u64()].clone()
+            score: s.1
+        })
     }
     hits
 }

@@ -1,0 +1,67 @@
+namespace bm25
+
+@overflow(wrap)
+priv fn bench_rng(state: u64) -> u64 {
+    let x = state ^ (state << 13)
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+priv fn bench_corpus(n_docs: u64, tokens_per_doc: u64) -> (Vec<DocKey>, Vec<str>) {
+    let keys: Vec<DocKey> = Vec.with_capacity(n_docs)
+    let docs: Vec<str> = Vec.with_capacity(n_docs)
+    let vocab: Vec<str> = [
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+        "iota", "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi",
+        "rho", "sigma", "tau", "upsilon", "phi", "chi", "psi", "omega",
+        "search", "index", "vector", "token", "score", "query", "document", "ranking",
+    ]
+    let state: u64 = 0x2545F4914F6CDD1D
+    for d in 0..n_docs {
+        keys.push(.Int(d.to_i64()))
+        let text = std.bytes.Bytes.with_capacity(tokens_per_doc * 8)
+        for t in 0..tokens_per_doc {
+            state = bench_rng(state)
+            if t > 0 { text.push_byte(' ') }
+            let w = vocab[state % vocab.len()]
+            text.push_str(w)
+        }
+        docs.push(text.to_str() ?? "")
+    }
+    (move keys, move docs)
+}
+
+pub fn bench_build_200x40(mut b: std.perf.Bencher) -> u64 {
+    let (keys, docs) = bench_corpus(200, 40)
+    let acc: u64 = 0
+    while b.step() {
+        let idx = Index.build(keys.view_of(), docs.view_of(), Config.default())
+        acc = acc.wrapping_add(idx.len())
+    }
+    acc
+}
+
+pub fn bench_search_200x40(mut b: std.perf.Bencher) -> u64 {
+    let (keys, docs) = bench_corpus(200, 40)
+    let idx = Index.build(keys.view_of(), docs.view_of(), Config.default())
+    let opts = SearchOptions { top_k: 10, ..SearchOptions.default() }
+    let acc: u64 = 0
+    while b.step() {
+        let hits = idx.search("alpha beta gamma delta epsilon", opts)
+        acc = acc.wrapping_add(hits.len())
+    }
+    acc
+}
+
+pub fn bench_search_conjunctive_200x40(mut b: std.perf.Bencher) -> u64 {
+    let (keys, docs) = bench_corpus(200, 40)
+    let idx = Index.build(keys.view_of(), docs.view_of(), Config.default())
+    let opts = SearchOptions { conjunctive: true, top_k: 10, ..SearchOptions.default() }
+    let acc: u64 = 0
+    while b.step() {
+        let hits = idx.search("alpha beta gamma", opts)
+        acc = acc.wrapping_add(hits.len())
+    }
+    acc
+}
