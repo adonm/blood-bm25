@@ -4,7 +4,7 @@
 Package {
     name: "bm25"
     version: "0.1.0"
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     caps: []
     deps: [
         Dep { name: "bitmap", source: .Blood }
