@@ -1,5 +1,7 @@
 # blood-bm25 (`bm25`)
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-bm25.svg)](https://bloodpkg.org/pkg/adonm/blood-bm25/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero FFI) **Okapi BM25** full-text search index backed by Roaring bitmap postings, positional phrase/slop matching, prefix and fuzzy queries, and Zstd-compressed portable segments.
 
 Only depends on Blood's first-party `bitmap` (`caps: []`) package at runtime — zero storage, filesystem, or cache coupling.
